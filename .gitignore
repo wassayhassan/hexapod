@@ -1,0 +1,6 @@
+.DS_Store
+/build/
+/builds/
+**/cmake-build-*/
+/hexapod-pico/build/
+/esp32_bridge/build/

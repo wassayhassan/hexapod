@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
 <title>Hexapod Control</title>
 <style>
-  @import url('https://fonts.googleapis.com/css2?family=Chakra+Petch:wght@400;600;700&family=JetBrains+Mono:wght@400;700&display=swap');
+
 
   :root {
     --bg: #0a0e14;
@@ -260,13 +260,29 @@
   .act-btn:disabled { opacity: .35; cursor: default; }
 
   footer { padding: 14px 20px 22px; }
+
+  html,body { height:auto; min-height:100dvh; overflow:auto; touch-action:pan-y; }
+  main { gap:13px; padding:10px 16px; }
+  .stick-wrap { touch-action:none; width:min(63vw,30dvh,300px); height:min(63vw,30dvh,300px); }
+  .cmd {font-size:32px;min-height:32px}
+  .log {height:54px;touch-action:pan-y}
+  .cmd-name, .log, .tunit {color:#aabaca}
+  .settings {display:grid;width:min(100%,460px);gap:8px;font:14px system-ui}
+  label {display:grid;grid-template-columns:85px 1fr 60px;align-items:center}
+  input {min-width:0;width:100%;accent-color:var(--accent);touch-action:none}
+  output {text-align:right;font:13px monospace;color:var(--accent)}
+  footer {text-align:center;padding:6px 14px 12px}
+  .act-btn {padding:12px 4px;letter-spacing:0}
+  #stop {background:#431b26;color:#ffd5dd;border:1px solid var(--red);padding:12px;font-weight:bold;border-radius:6px}
+  #notice {font:13px system-ui;color:var(--amber);text-align:center}
+  #statusTxt {letter-spacing:1px}
 </style>
 </head>
 <body>
   <header>
     <div>
       <div class="title">HEX<span>·</span>CTRL</div>
-      <div class="subtitle">BLE · NORDIC UART</div>
+      <div class="subtitle">V2 · SERVO2040</div>
     </div>
     <div class="status">
       <span class="dot" id="dot"></span>
@@ -294,13 +310,19 @@
     </div>
 
     <div class="telemetry">
-      <div class="tcell"><div class="tval stale" id="tVolts">--</div><div class="tunit">VOLTS</div></div>
+      <div class="tcell"><div class="tval stale" id="tVolts">--</div><div class="tunit">RAIL V</div></div>
       <div class="tcell"><div class="tval stale" id="tAmps">--</div><div class="tunit">AMPS</div></div>
       <div class="tcell"><div class="tval stale" id="tWatts">--</div><div class="tunit">WATTS</div></div>
     </div>
 
+    <div class="settings">
+      <label>Stride <input id="stride" type="range" min="20" max="50" value="50"><output id="strideOut">50 mm</output></label>
+      <label>Height <input id="height" type="range" min="35" max="43" value="38"><output id="heightOut">38 mm</output></label>
+      <button id="stop">STOP &amp; DISARM</button>
+      <div id="notice" role="status">Offline preview · drag to test speed</div>
+    </div>
     <div class="actions">
-      <button class="act-btn" id="standBtn" disabled>Stand</button>
+      <button class="act-btn" id="standBtn" disabled>Stand / Arm</button>
       <button class="act-btn rest" id="restBtn" disabled>Rest</button>
       <button class="act-btn" id="compactBtn" disabled>Compact</button>
     </div>
@@ -319,7 +341,7 @@
   const TX_UUID      = '6e400003-b5a3-f393-e0a9-e50e24dcca9e'; // notify <- ESP32
 
   let device = null, rxChar = null, txChar = null;
-  let lastCmd = 'S';
+  
 
   const knob       = document.getElementById('knob');
   const wrap       = document.querySelector('.stick-wrap');
@@ -346,12 +368,14 @@
   };
 
   function log(msg, cls='') {
-    const t = new Date().toLocaleTimeString('en-US', {hour12:false});
-    logEl.innerHTML += `<div class="${cls}">[${t}] ${msg}</div>`;
-    logEl.scrollTop = logEl.scrollHeight;
+    const row=document.createElement('div');
+    row.textContent=msg;
+    row.className=cls;
+    logEl.appendChild(row);
+    if(logEl.children.length>60) logEl.firstChild.remove();
+    logEl.scrollTop=logEl.scrollHeight;
   }
 
-  // Map joystick angle + magnitude to one of 8 directions (or S in deadzone)
   function vectorToCommand(dx, dy) {
     const mag = Math.hypot(dx, dy);
     if (mag < 0.35) return 'S';            // deadzone -> stop
@@ -377,35 +401,6 @@
     cmdEl.classList.toggle('stop', cmd === 'S');
   }
 
-  // Send only when direction changes
-  async function maybeSend(cmd) {
-    if (cmd === lastCmd) return;
-    lastCmd = cmd;
-    setCommandDisplay(cmd);
-    if (!rxChar) return;
-    try {
-      await rxChar.writeValue(new TextEncoder().encode(cmd + '\n'));
-      log('TX → ' + cmd, 'tx');
-    } catch (e) {
-      log('TX failed: ' + e.message, 'err');
-    }
-  }
-
-  // Send a command directly (for pose buttons). Updates lastCmd so the
-  // joystick won't re-send the same direction afterwards.
-  async function sendCommand(cmd) {
-    lastCmd = cmd;
-    setCommandDisplay(cmd);
-    if (!rxChar) return;
-    try {
-      await rxChar.writeValue(new TextEncoder().encode(cmd + '\n'));
-      log('TX → ' + cmd, 'tx');
-    } catch (e) {
-      log('TX failed: ' + e.message, 'err');
-    }
-  }
-
-  // Parse a "PWR:volts,amps,watts" line into the telemetry display.
   function handleTelemetry(txt) {
     if (!txt.startsWith('PWR:')) return false;
     const parts = txt.slice(4).split(',');
@@ -420,7 +415,7 @@
     tWatts.textContent = w.toFixed(2);
     [tVolts, tAmps, tWatts].forEach(el => el.classList.remove('stale'));
 
-    // simple voltage health coloring (tune thresholds to your pack)
+    // Servo rail thresholds mirror motion.h. This is downstream of the regulator.
     tVolts.classList.remove('warn', 'crit');
     if (v < 6.0)      tVolts.classList.add('crit');
     else if (v < 6.6) tVolts.classList.add('warn');
@@ -433,115 +428,158 @@
     return true;
   }
 
-  // ---- Joystick drag handling ----
-  let dragging = false;
-  let radius = 0, cx = 0, cy = 0;
+  const byId=id=>document.getElementById(id);
+  const heightInput=byId('height'), strideInput=byId('stride'), notice=byId('notice');
+  for(const input of [heightInput,strideInput]){
+    input.oninput=()=>{byId(input.id+'Out').textContent=input.value+' mm'};
+  }
+  let pointer=null, speed=0, direction='S', state='', lastStatus=0;
+  let busy=false, pending=null, generation=0, inhibited=true;
+  const live=()=>rxChar && performance.now()-lastStatus<900;
+  const armed=()=>live() && !inhibited && (state==='READY'||state==='MOVE');
 
-  function startDrag(e) {
-    const r = wrap.getBoundingClientRect();
-    cx = r.left + r.width/2;
-    cy = r.top + r.height/2;
-    radius = r.width/2 * 0.62;        // travel limit for knob center
-    dragging = true;
-    knob.style.transition = 'none';
-    moveDrag(e);
+  function render(){
+    const known=live() && state;
+    statusTxt.textContent=!rxChar?'OFFLINE':known||'WAITING';
+    standBtn.disabled=!known||state==='LOCK'||state==='RISING';
+    restBtn.disabled=compactBtn.disabled=!armed();
+    notice.textContent=!rxChar?'Offline preview · drag to test speed':
+      !known?'Waiting for v2 telemetry':state==='LOCK'?'Rail fault · outputs disabled · check supply':
+      state==='RISING'?'Standing up · wait for READY':!armed()?'Select Stand / Arm to enable movement':'Release to stand · speed follows joystick distance';
   }
 
-  function moveDrag(e) {
-    if (!dragging) return;
-    const p = e.touches ? e.touches[0] : e;
-    let dx = p.clientX - cx;
-    let dy = p.clientY - cy;
-    const dist = Math.hypot(dx, dy);
-    if (dist > radius) { dx = dx/dist*radius; dy = dy/dist*radius; }
-    knob.style.transform = `translate(${dx}px, ${dy}px)`;
-    // normalize to -1..1 for command mapping
-    maybeSend(vectorToCommand(dx/radius, dy/radius));
-  }
-
-  function endDrag() {
-    if (!dragging) return;
-    dragging = false;
-    knob.style.transition = 'transform .18s ease-out';
-    knob.style.transform = 'translate(0px, 0px)';
-    maybeSend('S');                   // auto-stop on release
-  }
-
-  wrap.addEventListener('mousedown', startDrag);
-  window.addEventListener('mousemove', moveDrag);
-  window.addEventListener('mouseup', endDrag);
-  wrap.addEventListener('touchstart', startDrag, {passive:false});
-  window.addEventListener('touchmove', (e)=>{ if(dragging) e.preventDefault(); moveDrag(e); }, {passive:false});
-  window.addEventListener('touchend', endDrag);
-
-  // ---- BLE connect / disconnect ----
-  async function connect() {
-    if (!navigator.bluetooth) {
-      log('Web Bluetooth not supported in this browser.', 'err');
-      alert('Web Bluetooth is not available. Use Chrome/Edge on desktop or Android (iOS needs Bluefy).');
+  // Serialize GATT writes. Keep at most one pending packet, never a backlog of motion.
+  async function send(packet){
+    if(!rxChar) return;
+    if(busy){
+      if(!pending || pending.startsWith('M') || packet==='X' ||
+         (pending!=='X' && !packet.startsWith('M'))) pending=packet;
       return;
     }
+    const epoch=generation;
+    busy=true;
     try {
-      log('Scanning…');
-      device = await navigator.bluetooth.requestDevice({
-        filters: [{ services: [SERVICE_UUID] }],
-        optionalServices: [SERVICE_UUID]
-      });
-      device.addEventListener('gattserverdisconnected', onDisconnected);
-      log('Connecting to ' + (device.name || 'device') + '…');
-      const server = await device.gatt.connect();
-      const svc = await server.getPrimaryService(SERVICE_UUID);
-      rxChar = await svc.getCharacteristic(RX_UUID);
-      txChar = await svc.getCharacteristic(TX_UUID);
-      await txChar.startNotifications();
-      txChar.addEventListener('characteristicvaluechanged', (ev) => {
-        const txt = new TextDecoder().decode(ev.target.value).trim();
-        if (!txt) return;
-        // PWR lines update the readout; everything else (ACK:x) goes to the log
-        if (handleTelemetry(txt)) return;
-        log('RX ← ' + txt, 'rx');
-      });
-      setConnected(true);
-      log('Connected.', 'tx');
-    } catch (e) {
-      log('Connect failed: ' + e.message, 'err');
+      await rxChar.writeValue(new TextEncoder().encode(packet));
+    } catch(e){
+      if(epoch===generation){
+        log('Write failed. Disconnecting.','err');
+        disconnect();
+      }
+    } finally {
+      if(epoch===generation){
+        busy=false;
+        const next=pending;
+        pending=null;
+        if(next && (!next.startsWith('M')||armed())) send(next);
+      }
     }
   }
-
-  function disconnect() {
-    if (device && device.gatt.connected) device.gatt.disconnect();
+  function motionPacket(){
+    return 'M'+direction+String(speed).padStart(3,'0')+heightInput.value+strideInput.value;
   }
-
-  function onDisconnected() {
-    setConnected(false);
-    rxChar = txChar = null;
-    log('Disconnected.', 'err');
-    // grey out telemetry
-    clearTimeout(telemTimer);
-    [tVolts, tAmps, tWatts].forEach(el => { el.textContent = '--'; el.classList.add('stale'); });
-    tVolts.classList.remove('warn', 'crit');
+  function center(){
+    pointer=null;
+    direction='S';speed=0;
+    knob.style.transform='translate(0,0)';
+    setCommandDisplay('S');
   }
-
-  function setConnected(on) {
-    dot.classList.toggle('on', on);
-    statusTxt.textContent = on ? 'ONLINE' : 'OFFLINE';
-    connectBtn.textContent = on ? 'Disconnect' : 'Connect';
-    connectBtn.classList.toggle('connected', on);
-    standBtn.disabled = restBtn.disabled = compactBtn.disabled = !on;
+  function disarm(){
+    center();inhibited=true;pending=null;
+    send('X');render();
   }
+  function release(e){
+    if(pointer===null || (e && pointer!==e.pointerId))return;
+    center();
+    if(armed()) send('T');
+  }
+  function move(e){
+    if(pointer!==e.pointerId)return;
+    const r=wrap.getBoundingClientRect(), radius=r.width*.31;
+    let x=e.clientX-r.left-r.width/2, y=e.clientY-r.top-r.height/2;
+    const distance=Math.hypot(x,y), scale=Math.min(1,radius/(distance||1));
+    x*=scale;y*=scale;
+    knob.style.transform='translate('+x+'px,'+y+'px)';
+    const old=direction;
+    direction=vectorToCommand(x/radius,y/radius);
+    speed=direction==='S'?0:Math.round(20+80*(Math.min(1,distance/radius)-.35)/.65);
+    setCommandDisplay(direction);
+    if(speed)cmdNameEl.textContent+= ' · '+speed+'%';
+    if(armed() && direction!==old)send(speed?motionPacket():'T');
+  }
+  wrap.onpointerdown=e=>{
+    if(pointer!==null || e.button!==0 || (rxChar&&!armed()))return;
+    wrap.setPointerCapture(e.pointerId);
+    pointer=e.pointerId;move(e);
+  };
+  wrap.onpointermove=move;
+  wrap.onpointerup=wrap.onpointercancel=wrap.onlostpointercapture=release;
+  window.addEventListener('blur',disarm);
+  window.addEventListener('pagehide',disarm);
+  window.addEventListener('keydown',e=>{if(e.key==='Escape')disarm()});
+  document.addEventListener('visibilitychange',()=>{if(document.hidden)disarm()});
+  byId('stop').onclick=disarm;
+  standBtn.onclick=()=>{center();inhibited=false;send('S')};
+  restBtn.onclick=()=>{center();send('Z');setCommandDisplay('Z')};
+  compactBtn.onclick=()=>{center();send('C');setCommandDisplay('C')};
 
-  // ---- Pose buttons ----
-  standBtn.addEventListener('click',   () => sendCommand('S'));
-  restBtn.addEventListener('click',    () => sendCommand('Z'));
-  compactBtn.addEventListener('click', () => sendCommand('C'));
+  setInterval(()=>{
+    if(rxChar && !live() && state){ state='';disarm(); }
+    if(pointer!==null && speed && armed() && !document.hidden && !busy) send(motionPacket());
+  },100);
 
-  connectBtn.addEventListener('click', () => {
-    if (device && device.gatt.connected) disconnect();
-    else connect();
-  });
-
-  setCommandDisplay('S');
-  log('Ready. Tap Connect to pair with Hexapod-ESP32.');
+  function receive(txt){
+    if(handleTelemetry(txt))return;
+    if(!/^V2:(IDLE|RISING|READY|MOVE|LOCK)$/.test(txt))return;
+    const next=txt.slice(3);
+    if(next!==state)log('Servo2040 · '+next,next==='LOCK'?'err':'rx');
+    if(next==='LOCK'||next==='IDLE'||next==='RISING'){
+      center();pending=null;
+      if(next==='LOCK')inhibited=true;
+    }
+    state=next;lastStatus=performance.now();render();
+  }
+  function resetLink(){
+    generation++;busy=false;pending=null;state='';inhibited=true;
+    device=rxChar=txChar=null;
+    center();clearTimeout(telemTimer);
+    for(const el of [tVolts,tAmps,tWatts]){el.textContent='--';el.classList.add('stale')}
+    dot.classList.remove('on');
+    connectBtn.textContent='Connect';
+    connectBtn.classList.remove('connected');
+    render();
+  }
+  function disconnect(){
+    const old=device;
+    resetLink();
+    if(old?.gatt.connected)old.gatt.disconnect();
+  }
+  async function connect(){
+    if(!navigator.bluetooth){log('Use a Web Bluetooth browser on localhost or HTTPS.','err');return}
+    connectBtn.disabled=true;
+    center();
+    const epoch=++generation;
+    try{
+      device=await navigator.bluetooth.requestDevice({filters:[{services:[SERVICE_UUID]}]});
+      device.addEventListener('gattserverdisconnected',()=>{if(epoch===generation)resetLink()});
+      const server=await device.gatt.connect();
+      const svc=await server.getPrimaryService(SERVICE_UUID);
+      const rx=await svc.getCharacteristic(RX_UUID);
+      const tx=await svc.getCharacteristic(TX_UUID);
+      tx.addEventListener('characteristicvaluechanged',ev=>{
+        if(epoch===generation)receive(new TextDecoder().decode(ev.target.value).trim());
+      });
+      await tx.startNotifications();
+      if(epoch!==generation)return;
+      rxChar=rx;txChar=tx;
+      dot.classList.add('on');
+      connectBtn.textContent='Disconnect';connectBtn.classList.add('connected');
+      disarm();
+    }catch(e){if(epoch===generation)disconnect();log(e.message,'err')}
+    finally{connectBtn.disabled=false}
+  }
+  connectBtn.onclick=()=>rxChar?disconnect():connect();
+  resetLink();
+  log('Hexapod v2 · servo supply monitoring only.');
 </script>
 </body>
 </html>

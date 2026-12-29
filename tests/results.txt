@@ -1,0 +1,3 @@
+1607040 targets, 0 clipped, longest simulated walk-to-stand 21 frames
+ESP32 callback and control integration checks passed
+Controller checks passed. BLE writes: X S MF1003850 MF1003850 MF0604320 T MR1004320 T MR1004320 X S MF1004320 X
